@@ -176,6 +176,7 @@ struct GoogleCalendarEvent: Identifiable, Equatable {
     let isAllDay: Bool
     let isCancelled: Bool
     let location: String?
+    let notes: String?
     let meetingLink: URL?
     let creatorEmail: String?
     let organizerEmail: String?
@@ -195,10 +196,15 @@ struct GoogleCalendarEvent: Identifiable, Equatable {
         attendees.contains(where: \.isSelf)
     }
 
-    /// Only the account that created an event can delete it from this app.
-    var canDelete: Bool {
+    /// Only the account that created an event can change it from this app.
+    var canEdit: Bool {
         guard let creatorEmail else { return false }
         return creatorEmail.caseInsensitiveCompare(ownerEmail) == .orderedSame
+    }
+
+    /// Deleting is restricted by the same ownership rule as editing.
+    var canDelete: Bool {
+        canEdit
     }
 
     var hasEnded: Bool {
@@ -523,6 +529,31 @@ final class GoogleCalendarService {
         return updated
     }
 
+    /// Updates an event created by the connected account while preserving fields not exposed by the editor.
+    func updateEvent(_ event: GoogleCalendarEvent, with draft: MeetingDraft, accessToken: String) async throws -> GoogleCalendarEvent {
+        guard event.canEdit,
+              let encodedEventID = event.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              var components = URLComponents(string: "https://www.googleapis.com/calendar/v3/calendars/primary/events/\(encodedEventID)")
+        else {
+            throw NotifierError.googleCalendarRequestFailed
+        }
+        components.queryItems = [URLQueryItem(name: "sendUpdates", value: draft.sendsInvitations && draft.canSendInvitations ? "all" : "none")]
+        guard let url = components.url else {
+            throw NotifierError.googleCalendarRequestFailed
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try encoder.encode(GoogleCalendarEventUpdate(draft: draft))
+        let response: GoogleCalendarEventResponse = try await decodedResponse(for: request, failure: .googleCalendarRequestFailed)
+        guard let updated = response.event(ownerEmail: event.ownerEmail) else {
+            throw NotifierError.googleCalendarResponseDecodingFailed("Updated event did not include usable dates.")
+        }
+        return updated
+    }
+
     func deleteEvent(_ event: GoogleCalendarEvent, accessToken: String) async throws {
         guard event.canDelete,
               let encodedEventID = event.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -714,6 +745,7 @@ private struct GoogleCalendarEventResponse: Decodable {
     let start: GoogleCalendarEventDate?
     let end: GoogleCalendarEventDate?
     let location: String?
+    let description: String?
     let hangoutLink: String?
     let htmlLink: String?
     let creator: GoogleCalendarPerson?
@@ -733,6 +765,7 @@ private struct GoogleCalendarEventResponse: Decodable {
             isAllDay: start?.date != nil,
             isCancelled: isCancelled,
             location: location,
+            notes: description,
             meetingLink: URL(string: hangoutLink ?? htmlLink ?? ""),
             creatorEmail: creator?.email,
             organizerEmail: organizer?.email,
@@ -867,6 +900,54 @@ private struct GoogleCalendarEventInsert: Encodable {
     private static func nonEmpty(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static let rfc3339Formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+}
+
+
+/// Fields exposed by the app's editor. Omitting recurrence and conference data preserves existing
+/// Google Calendar settings that this editor does not yet manage.
+private struct GoogleCalendarEventUpdate: Encodable {
+    let summary: String
+    let description: String?
+    let location: String?
+    let start: EventTime
+    let end: EventTime
+    let attendees: [Attendee]
+
+    struct EventTime: Encodable {
+        let date: String?
+        let dateTime: String?
+        let timeZone: String
+    }
+
+    struct Attendee: Encodable {
+        let email: String
+        let resource: Bool?
+    }
+
+    init(draft: MeetingDraft, calendar: Calendar = .current) {
+        let timeZone = draft.timeZone.identifier
+        summary = draft.trimmedTitle.isEmpty ? "Untitled meeting" : draft.trimmedTitle
+        let trimmedNotes = draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        description = trimmedNotes.isEmpty ? nil : trimmedNotes
+        let trimmedLocation = draft.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        location = trimmedLocation.isEmpty ? nil : trimmedLocation
+        if draft.isAllDay {
+            let exclusiveEnd = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: draft.endDate)) ?? draft.endDate
+            start = EventTime(date: DateOnly.string(from: draft.startDate), dateTime: nil, timeZone: timeZone)
+            end = EventTime(date: DateOnly.string(from: exclusiveEnd), dateTime: nil, timeZone: timeZone)
+        } else {
+            start = EventTime(date: nil, dateTime: Self.rfc3339Formatter.string(from: draft.startDate), timeZone: timeZone)
+            end = EventTime(date: nil, dateTime: Self.rfc3339Formatter.string(from: draft.endDate), timeZone: timeZone)
+        }
+        attendees = draft.guestEmails.map { Attendee(email: $0, resource: nil) }
+            + draft.rooms.map { Attendee(email: $0.email, resource: true) }
     }
 
     private static let rfc3339Formatter: ISO8601DateFormatter = {

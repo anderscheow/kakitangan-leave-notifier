@@ -37,7 +37,11 @@ struct ContentView: View {
             NewMeetingSheet(suggestions: model.meetingSuggestions)
                 .environmentObject(model)
         }
-        // Last in the chain so the sheet above inherits it too. Switches, segmented pickers,
+        .sheet(item: $model.editingMeeting) { event in
+            NewMeetingSheet(suggestions: model.meetingSuggestions, event: event)
+                .environmentObject(model)
+        }
+        // Last in the chain so the sheets above inherit it too. Switches, segmented pickers,
         // steppers, glass buttons, and links follow the brand accent instead of macOS system blue.
         .tint(.leaveAccent)
     }
@@ -591,7 +595,6 @@ private struct MeetingCalendarHeader: View {
                     .foregroundStyle(Color.leaveInk)
                 Spacer(minLength: 8)
                 GlassControlGroup(spacing: 8) {
-                    // Creating is the positive action here, so it carries the accent; refresh stays neutral.
                     Button {
                         model.beginNewMeeting()
                     } label: {
@@ -602,23 +605,6 @@ private struct MeetingCalendarHeader: View {
                     .disabled(!model.isGoogleCalendarConnected)
                     .help(model.isGoogleCalendarConnected ? "New meeting (⇧⌘N)" : "Connect Google Calendar in Settings to create meetings")
                     .accessibilityLabel("Create a Google Calendar meeting")
-
-                    // The spinner replaces the icon in place, so the header doesn't shift while refreshing.
-                    Button {
-                        Task { await model.refreshCalendarEvents() }
-                    } label: {
-                        if model.isRefreshingCalendar {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .buttonStyle(.liquidGlass)
-                    .controlSize(.small)
-                    .disabled(!model.isGoogleCalendarConnected || model.isRefreshingCalendar)
-                    .help(refreshHelp)
-                    .accessibilityLabel("Refresh Google Calendar meetings")
                 }
             }
 
@@ -627,13 +613,6 @@ private struct MeetingCalendarHeader: View {
                 .foregroundStyle(Color.leaveMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
-    }
-
-    private var refreshHelp: String {
-        if !model.isGoogleCalendarConnected {
-            return "Connect Google Calendar in Settings to refresh meetings"
-        }
-        return model.isRefreshingCalendar ? "Refreshing meetings…" : "Refresh meetings"
     }
 
     private var calendarSubtitle: String {
@@ -784,9 +763,14 @@ private struct MeetingRow: View {
                     }
                     .buttonStyle(.liquidGlassTinted(.leaveAccent))
                     .controlSize(.small)
+                    .frame(width: 28, height: 28)
                     .disabled(event.hasEnded)
                     .help(event.hasEnded ? "This meeting has ended" : "Join meeting")
                     .accessibilityLabel("Join \(event.title)")
+                }
+
+                if !event.isCancelled, event.canEdit || event.canRespond {
+                    MeetingEventActions(event: event)
                 }
 
                 if event.canDelete, !event.isCancelled {
@@ -802,6 +786,7 @@ private struct MeetingRow: View {
                     }
                     .buttonStyle(.liquidGlass)
                     .controlSize(.small)
+                    .frame(width: 28, height: 28)
                     .disabled(model.deletingEventIDs.contains(event.id))
                     .help("Delete meeting")
                     .accessibilityLabel("Delete \(event.title)")
@@ -853,41 +838,10 @@ private struct MeetingResponseControls: View {
     let event: GoogleCalendarEvent
 
     var body: some View {
-        HStack(spacing: 8) {
-            replyStatus
-
-            Spacer(minLength: 8)
-
-            GlassControlGroup(spacing: 6) {
-                ForEach([CalendarResponseStatus.accepted, .tentative, .declined]) { response in
-                    responseButton(response)
-                }
-            }
-            .disabled(!canReply)
-        }
-        .leaveAnimation(LeaveMotion.quick, value: event.selfResponseStatus)
-        .leaveAnimation(LeaveMotion.quick, value: isSending)
-    }
-
-    private var isSending: Bool {
-        model.respondingEventIDs.contains(event.id)
-    }
-
-    /// Replies are blocked while one is being sent and for meetings you weren't invited to.
-    private var canReply: Bool {
-        event.canRespond && !isSending
-    }
-
-    @ViewBuilder
-    private var replyStatus: some View {
-        if isSending {
-            HStack(spacing: 6) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Sending reply…")
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(Color.leaveMuted)
+        if model.respondingEventIDs.contains(event.id) {
+            Label("Sending reply…", systemImage: "arrow.triangle.2.circlepath")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.leaveMuted)
         } else if event.canRespond {
             Label(event.selfResponseStatus.title, systemImage: event.selfResponseStatus.icon)
                 .font(.caption.weight(.medium))
@@ -898,36 +852,49 @@ private struct MeetingResponseControls: View {
                 .foregroundStyle(Color.leaveMuted)
         }
     }
+}
 
-    /// Every answer keeps its own color (with a distinct symbol, so color is never the only cue).
-    /// The current answer is selected, not disabled: a disabled reply looked unavailable.
-    private func responseButton(_ response: CalendarResponseStatus) -> some View {
-        let isCurrent = event.canRespond && event.selfResponseStatus == response
-        return Button {
-            guard !isCurrent else {
-                return
+
+/// Consolidates edit and RSVP options into one concise menu on the meeting row.
+private struct MeetingEventActions: View {
+    @EnvironmentObject private var model: AppModel
+
+    let event: GoogleCalendarEvent
+
+    var body: some View {
+        Menu {
+            if event.canEdit {
+                Button {
+                    model.beginEditingMeeting(event)
+                } label: {
+                    Label("Edit meeting", systemImage: "pencil")
+                }
             }
-            Task { await model.respondToMeeting(event, with: response) }
-        } label: {
-            Image(systemName: response.icon)
-                .symbolVariant(isCurrent ? .fill : .none)
-                .leaveSymbolBounce(value: isCurrent)
-        }
-        .buttonStyle(isCurrent ? .liquidGlassSelected(response.tint) : .liquidGlassTinted(response.tint))
-        .controlSize(.small)
-        .help(responseHelp(for: response, isCurrent: isCurrent))
-        .accessibilityLabel("\(response.title) \(event.title)")
-        .accessibilityAddTraits(isCurrent ? .isSelected : [])
-    }
 
-    private func responseHelp(for response: CalendarResponseStatus, isCurrent: Bool) -> String {
-        if !event.canRespond {
-            return "Only invited guests can reply to this meeting"
+            if event.canEdit && event.canRespond {
+                Divider()
+            }
+
+            if event.canRespond {
+                Section("Your response") {
+                    ForEach([CalendarResponseStatus.accepted, .tentative, .declined]) { response in
+                        Button {
+                            Task { await model.respondToMeeting(event, with: response) }
+                        } label: {
+                            Label(response.title, systemImage: response.icon)
+                        }
+                        .disabled(model.respondingEventIDs.contains(event.id) || event.selfResponseStatus == response)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
         }
-        if isSending {
-            return "Sending your reply…"
-        }
-        return isCurrent ? "Your reply: \(response.title)" : "Reply \(response.title)"
+        .buttonStyle(.liquidGlass)
+        .controlSize(.small)
+        .frame(width: 28, height: 28)
+        .help("Meeting actions")
+        .accessibilityLabel("Actions for \(event.title)")
     }
 }
 

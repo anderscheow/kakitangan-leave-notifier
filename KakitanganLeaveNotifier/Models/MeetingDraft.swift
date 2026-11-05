@@ -134,6 +134,25 @@ struct MeetingDraft: Equatable {
         recurrence = MeetingRecurrence(endDate: calendar.date(byAdding: .month, value: 1, to: start) ?? start)
     }
 
+    /// Seeds the editor with fields the calendar API makes available for an existing meeting.
+    init(event: GoogleCalendarEvent, calendar: Calendar = .current) {
+        title = event.title
+        startDate = event.startDate
+        endDate = event.isAllDay
+            ? calendar.date(byAdding: .day, value: -1, to: event.endDate) ?? event.endDate
+            : event.endDate
+        isAllDay = event.isAllDay
+        guestEmails = event.attendees
+            .filter { !$0.isResource && !$0.isSelf }
+            .map(\.email)
+        rooms = event.attendees
+            .filter(\.isResource)
+            .map { MeetingRoom(email: $0.email, name: $0.name) }
+        location = event.location ?? ""
+        notes = event.notes ?? ""
+        recurrence = MeetingRecurrence(endDate: calendar.date(byAdding: .month, value: 1, to: startDate) ?? startDate)
+    }
+
     var trimmedTitle: String {
         title.trimmingCharacters(in: .whitespacesAndNewlines)
     }

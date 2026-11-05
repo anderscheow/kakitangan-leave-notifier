@@ -126,6 +126,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var respondingEventIDs: Set<String> = []
     /// Events with a deletion in flight, so they cannot be deleted twice.
     @Published private(set) var deletingEventIDs: Set<String> = []
+    /// Events with an edit in flight, so their controls cannot submit stale changes.
+    @Published private(set) var updatingEventIDs: Set<String> = []
+    @Published var editingMeeting: GoogleCalendarEvent?
     @Published var dashboardSection: DashboardSection = .overview
     @Published var settingsSection: SettingsSection = .account
     @Published var isPresentingNewMeeting: Bool = false
@@ -863,6 +866,44 @@ final class AppModel: ObservableObject {
             )
             await refreshCalendarEvents()
             statusMessage = "Created \"\(created.title)\" for \(created.timeRangeText)."
+            return true
+        } catch {
+            statusMessage = googleCalendarStatusMessage(for: error)
+            return false
+        }
+    }
+
+    /// Opens the editor only for meetings created by the connected account.
+    func beginEditingMeeting(_ event: GoogleCalendarEvent) {
+        guard event.canEdit else {
+            return
+        }
+        editingMeeting = event
+    }
+
+    /// Updates an owned meeting and replaces its row with the server's canonical version.
+    func updateMeeting(_ event: GoogleCalendarEvent, with draft: MeetingDraft) async -> Bool {
+        guard event.canEdit, !updatingEventIDs.contains(event.id) else {
+            return false
+        }
+        updatingEventIDs.insert(event.id)
+        defer { updatingEventIDs.remove(event.id) }
+
+        do {
+            let service = GoogleCalendarService()
+            let user = try await service.userWithCalendarEventsScope(
+                service.restorePreviousSignIn(),
+                presenting: NSApp.oauthPresentationWindow,
+            )
+            let updated = try await service.updateEvent(
+                event,
+                with: draft,
+                accessToken: service.accessToken(for: user),
+            )
+            if let index = calendarEvents.firstIndex(where: { $0.id == event.id }) {
+                calendarEvents[index] = updated
+            }
+            statusMessage = "Updated \"\(updated.title)\"."
             return true
         } catch {
             statusMessage = googleCalendarStatusMessage(for: error)

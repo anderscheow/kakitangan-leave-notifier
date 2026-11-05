@@ -6,9 +6,16 @@ import SwiftUI
 struct NewMeetingSheet: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var suggestions: MeetingSuggestionStore
+    let event: GoogleCalendarEvent?
     @Environment(\.dismiss) private var dismiss
 
-    @State private var draft = MeetingDraft()
+    @State private var draft: MeetingDraft
+
+    init(suggestions: MeetingSuggestionStore, event: GoogleCalendarEvent? = nil) {
+        self.suggestions = suggestions
+        self.event = event
+        _draft = State(initialValue: event.map { MeetingDraft(event: $0) } ?? MeetingDraft())
+    }
     @State private var guestQuery = ""
     @State private var guestInputError: String?
     @State private var availability: [String: GuestAvailability] = [:]
@@ -367,21 +374,28 @@ struct NewMeetingSheet: View {
 
             // ⌘↩ rather than ↩, because Return in the guest field adds a guest.
             Button {
-                create()
+                save()
             } label: {
-                if model.isCreatingMeeting {
+                if isSaving {
                     ProgressView()
                         .controlSize(.small)
                 } else {
-                    Text("Create")
+                    Text(event == nil ? "Create" : "Save changes")
                 }
             }
             .buttonStyle(.liquidGlassProminent)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(model.isCreatingMeeting || draft.validationMessage() != nil)
-            .help("Create meeting (⌘↩)")
+            .disabled(isSaving || draft.validationMessage() != nil)
+            .help(event == nil ? "Create meeting (⌘↩)" : "Save meeting changes (⌘↩)")
         }
         .leaveAnimation(value: createError ?? draft.validationMessage())
+    }
+
+    private var isSaving: Bool {
+        if let event {
+            return model.updatingEventIDs.contains(event.id)
+        }
+        return model.isCreatingMeeting
     }
 
     /// Everything whose change should animate the form, combined so one animation drives it.
@@ -391,7 +405,7 @@ struct NewMeetingSheet: View {
             + ["repeats:\(draft.recurrence.repeats)", "available:\(isAvailabilityCurrent)"]
     }
 
-    private func create() {
+    private func save() {
         // Don't silently drop an address that was typed but not yet committed.
         guestInputError = GuestAutocompleteField.commit(query: &guestQuery, into: &draft)
         guard guestInputError == nil else {
@@ -399,7 +413,13 @@ struct NewMeetingSheet: View {
         }
         createError = nil
         Task {
-            if await model.createMeeting(draft) {
+            let didSave: Bool
+            if let event {
+                didSave = await model.updateMeeting(event, with: draft)
+            } else {
+                didSave = await model.createMeeting(draft)
+            }
+            if didSave {
                 dismiss()
             } else {
                 createError = model.statusMessage
