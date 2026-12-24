@@ -86,7 +86,8 @@ OAuth consent screen in Google Auth Platform.
 
 The app uses [Sparkle 2](https://sparkle-project.org/) for secure in-app updates.
 Users install a signed `.pkg` once; later updates download a Developer ID-signed,
-notarized, Sparkle-signed `.zip` archive without re-running the installer.
+notarized, Sparkle-signed `.dmg` without re-running the installer. The same `.dmg`
+also works as a drag-to-Applications download.
 
 The appcast is published at:
 
@@ -158,9 +159,9 @@ base64 -i developer-id-installer.p12 | pbcopy
    ```
 
 3. The `Release macOS app` workflow archives the app, signs it with Developer
-   ID, notarizes and staples the app and installer, publishes the `.zip` and
+   ID, notarizes and staples the app, `.dmg`, and installer, publishes the `.dmg` and
    `.pkg` to this repository's GitHub Release, then publishes the signed
-   Sparkle `.zip` and `appcast.xml` to the public updates repository.
+   Sparkle `.dmg` and `appcast.xml` to the public updates repository.
 4. Download the published `.pkg` on a separate Mac or macOS user account to
    test the initial install. Then install the previous version and use **Check
    for Updates…** to validate the in-app upgrade path.

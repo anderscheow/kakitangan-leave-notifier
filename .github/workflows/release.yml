@@ -162,13 +162,16 @@ jobs:
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          DEVELOPER_ID_APPLICATION_IDENTITY: ${{ secrets.DEVELOPER_ID_APPLICATION_IDENTITY }}
           DEVELOPER_ID_INSTALLER_IDENTITY: ${{ secrets.DEVELOPER_ID_INSTALLER_IDENTITY }}
         run: |
           set -euo pipefail
           VERSION="${{ steps.release.outputs.version }}"
           APP_PATH="$RUNNER_TEMP/KakitanganLeaveNotifier.xcarchive/Products/Applications/$APP_NAME.app"
           RELEASE_DIRECTORY="$RUNNER_TEMP/release"
-          UPDATE_ARCHIVE="$RELEASE_DIRECTORY/KakitanganLeaveNotifier-$VERSION.zip"
+          UPDATE_ARCHIVE="$RELEASE_DIRECTORY/KakitanganLeaveNotifier-$VERSION.dmg"
+          NOTARIZATION_ZIP="$RUNNER_TEMP/notarize-app.zip"
+          DMG_STAGING="$RUNNER_TEMP/dmg-staging"
           INSTALLER_PACKAGE="$RELEASE_DIRECTORY/KakitanganLeaveNotifier-$VERSION.pkg"
           API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
           NOTARY_ARGUMENTS=(
@@ -199,13 +202,31 @@ jobs:
           mkdir -p "$RELEASE_DIRECTORY"
           printf '%s' "$APP_STORE_CONNECT_API_KEY_P8" > "$API_KEY_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          ditto -c -k --keepParent "$APP_PATH" "$UPDATE_ARCHIVE"
-          notarize "$UPDATE_ARCHIVE"
+          # Notarize the app on its own first so the copy inside the DMG carries a stapled
+          # ticket and passes Gatekeeper offline after Sparkle or the user copies it out.
+          ditto -c -k --keepParent "$APP_PATH" "$NOTARIZATION_ZIP"
+          notarize "$NOTARIZATION_ZIP"
+          rm "$NOTARIZATION_ZIP"
           xcrun stapler staple "$APP_PATH"
           spctl -a -vv -t exec "$APP_PATH"
 
-          rm "$UPDATE_ARCHIVE"
-          ditto -c -k --keepParent "$APP_PATH" "$UPDATE_ARCHIVE"
+          # Drag-to-install DMG, also used as the Sparkle update archive. ditto preserves the
+          # framework symlinks Sparkle requires; APFS + lzfse (ULFO) is Sparkle's recommendation.
+          mkdir -p "$DMG_STAGING"
+          ditto "$APP_PATH" "$DMG_STAGING/$APP_NAME.app"
+          ln -s /Applications "$DMG_STAGING/Applications"
+          hdiutil create \
+            -volname "$APP_NAME" \
+            -srcfolder "$DMG_STAGING" \
+            -fs APFS \
+            -format ULFO \
+            -ov \
+            "$UPDATE_ARCHIVE"
+          codesign --sign "$DEVELOPER_ID_APPLICATION_IDENTITY" --timestamp "$UPDATE_ARCHIVE"
+          notarize "$UPDATE_ARCHIVE"
+          xcrun stapler staple "$UPDATE_ARCHIVE"
+          spctl -a -vv -t open --context context:primary-signature "$UPDATE_ARCHIVE"
+
           productbuild \
             --sign "$DEVELOPER_ID_INSTALLER_IDENTITY" \
             --component "$APP_PATH" /Applications \
@@ -222,7 +243,7 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.release.outputs.version }}"
           UPDATE_DIRECTORY="$RUNNER_TEMP/updates"
-          UPDATE_ARCHIVE="$RUNNER_TEMP/release/KakitanganLeaveNotifier-$VERSION.zip"
+          UPDATE_ARCHIVE="$RUNNER_TEMP/release/KakitanganLeaveNotifier-$VERSION.dmg"
           RELEASE_NOTES="$UPDATE_DIRECTORY/KakitanganLeaveNotifier-$VERSION.html"
           SPARKLE_GENERATE_APPC="$RUNNER_TEMP/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
           DOWNLOAD_URL_PREFIX="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/"
@@ -284,7 +305,7 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.release.outputs.version }}"
           gh release create "$GITHUB_REF_NAME" \
-            "$RUNNER_TEMP/release/KakitanganLeaveNotifier-$VERSION.zip" \
+            "$RUNNER_TEMP/release/KakitanganLeaveNotifier-$VERSION.dmg" \
             "$RUNNER_TEMP/release/KakitanganLeaveNotifier-$VERSION.pkg" \
             "$RUNNER_TEMP/updates/KakitanganLeaveNotifier-$VERSION.html" \
             "$RUNNER_TEMP/updates/appcast.xml#appcast.xml" \

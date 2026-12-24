@@ -13,8 +13,8 @@ Pushing a `vX.Y.Z` tag triggers **Release macOS app** (`.github/workflows/releas
 
 1. Derives the version from the tag (`vX.Y.Z` → `X.Y.Z`) and **fails unless it matches `MAJOR.MINOR.PATCH`**. The build number is the workflow run number.
 2. Archives a Release build signed with the Developer ID Application certificate (hardened runtime), injecting `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` from the tag — **do not bump the version in `project.pbxproj`; the tag drives it.**
-3. Notarizes and staples the app, then builds a signed + notarized `.pkg` and a Sparkle `.zip`.
-4. Publishes a GitHub Release `Kakitangan Leave Notifier X.Y.Z` with the `.zip` and `.pkg` attached (notes come from the tag body, else generated from commits).
+3. Notarizes and staples the app, then builds a signed + notarized `.pkg` and a signed + notarized `.dmg` (drag-to-install download and Sparkle update archive).
+4. Publishes a GitHub Release `Kakitangan Leave Notifier X.Y.Z` with the `.dmg` and `.pkg` attached (notes come from the tag body, else generated from commits).
 5. Regenerates the Sparkle **appcast** (EdDSA-signed with `SPARKLE_EDDSA_PRIVATE_KEY`, keeping the newest 3 versions) and deploys it to GitHub Pages at the `SUFeedURL`.
 
 Step 5 is what makes the **updater** work: existing installs poll
