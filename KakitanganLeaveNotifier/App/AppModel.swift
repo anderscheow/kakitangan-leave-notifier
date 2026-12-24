@@ -996,7 +996,11 @@ final class AppModel: ObservableObject {
                 with: draft,
                 accessToken: service.accessToken(for: user),
             )
-            if let index = calendarEvents.firstIndex(where: { $0.id == event.id }) {
+            // A series edit changes every listed occurrence (and making a meeting repeat adds
+            // new ones), so reload the expanded list instead of swapping one row.
+            if draft.recurrence.repeats || !event.recurrence.isEmpty {
+                await refreshCalendarEvents()
+            } else if let index = calendarEvents.firstIndex(where: { $0.id == event.id }) {
                 calendarEvents[index] = updated
             }
             statusMessage = "Updated \"\(updated.title)\"."
@@ -1005,6 +1009,21 @@ final class AppModel: ObservableObject {
             statusMessage = googleCalendarStatusMessage(for: error)
             return false
         }
+    }
+
+    /// The parent event of a repeating meeting, which holds the series' rule. Edits are applied to
+    /// it so they cover every occurrence.
+    func meetingSeries(for occurrence: GoogleCalendarEvent) async throws -> GoogleCalendarEvent {
+        guard let seriesID = occurrence.recurringEventID else {
+            return occurrence
+        }
+        let service = GoogleCalendarService()
+        let user = try await service.restorePreviousSignIn()
+        return try await service.fetchEvent(
+            id: seriesID,
+            ownerEmail: occurrence.ownerEmail,
+            accessToken: service.accessToken(for: user),
+        )
     }
 
     /// Free/busy for every guest and room plus the calendar owner, keyed by lowercased email.

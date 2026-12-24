@@ -1,30 +1,92 @@
 import Foundation
 
 
-/// How often a new meeting repeats. Mirrors the presets in Google Calendar's own event editor.
+/// RFC 5545 `FREQ` values the editor supports, matching Google Calendar's custom-repeat units.
 enum MeetingRecurrenceFrequency: String, CaseIterable, Identifiable {
     case none
-    case daily
-    case weekdays
-    case weekly
-    case monthly
+    case daily = "DAILY"
+    case weekly = "WEEKLY"
+    case monthly = "MONTHLY"
+    case yearly = "YEARLY"
 
     var id: String { rawValue }
 
-    var title: String {
+    static let repeating: [MeetingRecurrenceFrequency] = [.daily, .weekly, .monthly, .yearly]
+
+    func unitTitle(count: Int) -> String {
+        let singular: String
         switch self {
         case .none:
-            return "Does not repeat"
+            return ""
         case .daily:
-            return "Daily"
-        case .weekdays:
-            return "Every weekday (Mon–Fri)"
+            singular = "day"
         case .weekly:
-            return "Weekly"
+            singular = "week"
         case .monthly:
-            return "Monthly"
+            singular = "month"
+        case .yearly:
+            singular = "year"
         }
+        return count == 1 ? singular : singular + "s"
     }
+}
+
+
+/// Day of the week, keyed by `Calendar` weekday numbers (1 = Sunday) with its RFC 5545 code.
+enum MeetingWeekday: Int, CaseIterable, Identifiable, Comparable {
+    case sunday = 1, monday, tuesday, wednesday, thursday, friday, saturday
+
+    var id: Int { rawValue }
+
+    var code: String {
+        ["SU", "MO", "TU", "WE", "TH", "FR", "SA"][rawValue - 1]
+    }
+
+    init?(code: String) {
+        guard let weekday = Self.allCases.first(where: { $0.code == code }) else {
+            return nil
+        }
+        self = weekday
+    }
+
+    init(of date: Date, calendar: Calendar) {
+        self = MeetingWeekday(rawValue: calendar.component(.weekday, from: date)) ?? .monday
+    }
+
+    static let workweek: Set<MeetingWeekday> = [.monday, .tuesday, .wednesday, .thursday, .friday]
+
+    /// Monday-first, the order Google Calendar writes `BYDAY` in.
+    private var mondayFirstIndex: Int {
+        (rawValue + 5) % 7
+    }
+
+    static func < (lhs: MeetingWeekday, rhs: MeetingWeekday) -> Bool {
+        lhs.mondayFirstIndex < rhs.mondayFirstIndex
+    }
+
+    func name(calendar: Calendar) -> String {
+        calendar.weekdaySymbols[rawValue - 1]
+    }
+
+    func shortName(calendar: Calendar) -> String {
+        calendar.shortWeekdaySymbols[rawValue - 1]
+    }
+
+    func initial(calendar: Calendar) -> String {
+        calendar.veryShortWeekdaySymbols[rawValue - 1]
+    }
+}
+
+
+/// Which day a monthly series lands on. The actual day comes from the series start, so moving
+/// the start keeps the rule consistent instead of leaving it pinned to the old date.
+enum MeetingMonthlyPattern: Hashable {
+    /// Same day number each month, e.g. "on day 24".
+    case dayOfMonth
+    /// Same weekday and week, e.g. "on the fourth Thursday".
+    case weekdayOfMonth
+    /// Last occurrence of the weekday, e.g. "on the last Thursday".
+    case lastWeekdayOfMonth
 }
 
 
@@ -34,24 +96,47 @@ enum MeetingRecurrenceEnd: String, CaseIterable, Identifiable {
     case afterOccurrences
 
     var id: String { rawValue }
+}
 
-    var title: String {
-        switch self {
-        case .never:
-            return "Never"
-        case .onDate:
-            return "On date"
-        case .afterOccurrences:
-            return "After"
-        }
+
+/// Week-of-month position of a date, used for "the fourth Thursday" style monthly rules.
+struct MonthlyWeekdayPosition {
+    let weekday: MeetingWeekday
+    /// 1...5, counted from the start of the month.
+    let ordinal: Int
+    /// Whether no later occurrence of this weekday exists in the month.
+    let isLast: Bool
+
+    init(of date: Date, calendar: Calendar) {
+        let day = calendar.component(.day, from: date)
+        let daysInMonth = calendar.range(of: .day, in: .month, for: date)?.count ?? 31
+        weekday = MeetingWeekday(of: date, calendar: calendar)
+        ordinal = (day - 1) / 7 + 1
+        isLast = day + 7 > daysInMonth
+    }
+
+    /// Fifth occurrences only exist in some months, so they repeat as "last" like Google does.
+    var supportsOrdinal: Bool {
+        ordinal <= 4
+    }
+
+    var ordinalName: String {
+        ["first", "second", "third", "fourth", "fifth"][min(ordinal, 5) - 1]
     }
 }
 
 
+/// A Google Calendar–style repeat rule. Presets and the Custom dialog both produce this value, and
+/// it converts to and from the RRULE line Google stores on the series.
 struct MeetingRecurrence: Equatable {
     static let occurrenceRange = 1...730
+    static let intervalRange = 1...99
 
     var frequency: MeetingRecurrenceFrequency = .none
+    var interval: Int = 1
+    /// Weekly days. Empty means "the start date's weekday", which Google infers from the start.
+    var weekdays: Set<MeetingWeekday> = []
+    var monthlyPattern: MeetingMonthlyPattern = .dayOfMonth
     var end: MeetingRecurrenceEnd = .never
     var endDate: Date
     var occurrenceCount: Int = 10
@@ -60,40 +145,89 @@ struct MeetingRecurrence: Equatable {
         frequency != .none
     }
 
-    /// RFC 5545 rule for Google's `recurrence` field. Weekly and monthly rules repeat on the start
-    /// date's weekday / day of month, which Google infers from the event start.
-    func rule(isAllDay: Bool, calendar: Calendar = .current) -> String? {
-        let base: String
-        switch frequency {
-        case .none:
-            return nil
-        case .daily:
-            base = "FREQ=DAILY"
-        case .weekdays:
-            base = "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
-        case .weekly:
-            base = "FREQ=WEEKLY"
-        case .monthly:
-            base = "FREQ=MONTHLY"
-        }
+    // MARK: Presets
 
+    /// The quick choices in Google Calendar's Repeat menu for a series starting on `startDate`.
+    static func presets(startDate: Date, endDate: Date, calendar: Calendar = .current) -> [MeetingRecurrence] {
+        let position = MonthlyWeekdayPosition(of: startDate, calendar: calendar)
+        let base = MeetingRecurrence(endDate: endDate)
+        var daily = base
+        daily.frequency = .daily
+        var weekly = base
+        weekly.frequency = .weekly
+        var monthly = base
+        monthly.frequency = .monthly
+        monthly.monthlyPattern = position.supportsOrdinal ? .weekdayOfMonth : .lastWeekdayOfMonth
+        var yearly = base
+        yearly.frequency = .yearly
+        var weekdays = base
+        weekdays.frequency = .weekly
+        weekdays.weekdays = MeetingWeekday.workweek
+        return [daily, weekly, monthly, yearly, weekdays]
+    }
+
+    /// Starting point for the Custom dialog: the current rule, or weekly on the start's weekday.
+    func customSeed(startDate: Date, calendar: Calendar = .current) -> MeetingRecurrence {
+        var seed = self
+        if !seed.repeats {
+            seed.frequency = .weekly
+        }
+        if seed.frequency == .weekly, seed.weekdays.isEmpty {
+            seed.weekdays = [MeetingWeekday(of: startDate, calendar: calendar)]
+        }
+        // Show the pattern the start can satisfy, so the monthly picker always has a selection.
+        seed.monthlyPattern = Self.resolved(seed.monthlyPattern, for: MonthlyWeekdayPosition(of: startDate, calendar: calendar))
+        return seed
+    }
+
+    // MARK: RRULE
+
+    /// RFC 5545 rule for Google's `recurrence` field, or nil when the meeting doesn't repeat.
+    func rule(startDate: Date, isAllDay: Bool, calendar: Calendar = .current) -> String? {
+        guard repeats else {
+            return nil
+        }
+        var parts = ["FREQ=\(frequency.rawValue)"]
+        let clampedInterval = min(max(interval, Self.intervalRange.lowerBound), Self.intervalRange.upperBound)
+        if clampedInterval > 1 {
+            parts.append("INTERVAL=\(clampedInterval)")
+        }
+        switch frequency {
+        case .weekly:
+            let startWeekday = MeetingWeekday(of: startDate, calendar: calendar)
+            // A lone start weekday is what Google infers anyway, so omit it like Google does.
+            if !weekdays.isEmpty, weekdays != [startWeekday] {
+                parts.append("BYDAY=" + weekdays.sorted().map(\.code).joined(separator: ","))
+            }
+        case .monthly:
+            let position = MonthlyWeekdayPosition(of: startDate, calendar: calendar)
+            switch Self.resolved(monthlyPattern, for: position) {
+            case .dayOfMonth:
+                break
+            case .weekdayOfMonth:
+                parts.append("BYDAY=\(position.ordinal)\(position.weekday.code)")
+            case .lastWeekdayOfMonth:
+                parts.append("BYDAY=-1\(position.weekday.code)")
+            }
+        case .none, .daily, .yearly:
+            break
+        }
         switch end {
         case .never:
-            return "RRULE:\(base)"
+            break
         case .afterOccurrences:
             let count = min(max(occurrenceCount, Self.occurrenceRange.lowerBound), Self.occurrenceRange.upperBound)
-            return "RRULE:\(base);COUNT=\(count)"
+            parts.append("COUNT=\(count)")
         case .onDate:
-            return "RRULE:\(base);UNTIL=\(untilValue(isAllDay: isAllDay, calendar: calendar))"
+            parts.append("UNTIL=\(untilValue(isAllDay: isAllDay, calendar: calendar))")
         }
+        return "RRULE:" + parts.joined(separator: ";")
     }
 
     /// UNTIL must match the start's value type: a plain date for all-day events, otherwise a UTC
     /// timestamp. Timed series use the last second of the chosen local day so that day is included.
     private func untilValue(isAllDay: Bool, calendar: Calendar) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
+        let formatter = Self.untilFormatter()
         if isAllDay {
             formatter.timeZone = calendar.timeZone
             formatter.dateFormat = "yyyyMMdd"
@@ -104,6 +238,207 @@ struct MeetingRecurrence: Equatable {
         formatter.timeZone = TimeZone(identifier: "UTC")
         formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
         return formatter.string(from: endOfDay)
+    }
+
+    /// Reads UNTIL back as the local day it ends on (date, UTC timestamp, or floating time).
+    private static func untilDate(from value: String, calendar: Calendar) -> Date? {
+        let formatter = untilFormatter()
+        let attempts: [(format: String, timeZone: TimeZone?)] = [
+            ("yyyyMMdd'T'HHmmss'Z'", TimeZone(identifier: "UTC")),
+            ("yyyyMMdd'T'HHmmss", calendar.timeZone),
+            ("yyyyMMdd", calendar.timeZone),
+        ]
+        for attempt in attempts {
+            formatter.dateFormat = attempt.format
+            formatter.timeZone = attempt.timeZone
+            if let date = formatter.date(from: value) {
+                return calendar.startOfDay(for: date)
+            }
+        }
+        return nil
+    }
+
+    private static func untilFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        return formatter
+    }
+
+    // MARK: Summary
+
+    /// Google-style description, e.g. "Every 2 weeks on Mon, Wed, until Jan 5, 2027".
+    func summary(startDate: Date, calendar: Calendar = .current) -> String {
+        guard repeats else {
+            return "Does not repeat"
+        }
+        let base = frequencySummary(startDate: startDate, calendar: calendar)
+        switch end {
+        case .never:
+            return base
+        case .afterOccurrences:
+            return "\(base), \(occurrenceCount) time\(occurrenceCount == 1 ? "" : "s")"
+        case .onDate:
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .none
+            return "\(base), until \(formatter.string(from: endDate))"
+        }
+    }
+
+    private func frequencySummary(startDate: Date, calendar: Calendar) -> String {
+        let every = interval == 1 ? nil : "Every \(interval) \(frequency.unitTitle(count: interval))"
+        switch frequency {
+        case .none:
+            return "Does not repeat"
+        case .daily:
+            return every ?? "Daily"
+        case .weekly:
+            let days = weekdays.isEmpty ? [MeetingWeekday(of: startDate, calendar: calendar)] : weekdays.sorted()
+            if interval == 1, Set(days) == MeetingWeekday.workweek {
+                return "Every weekday (Mon–Fri)"
+            }
+            let dayList = days.count == 1
+                ? days[0].name(calendar: calendar)
+                : days.map { $0.shortName(calendar: calendar) }.joined(separator: ", ")
+            return "\(every ?? "Weekly") on \(dayList)"
+        case .monthly:
+            return "\(every ?? "Monthly") \(monthlyPatternTitle(monthlyPattern, startDate: startDate, calendar: calendar))"
+        case .yearly:
+            let formatter = DateFormatter()
+            formatter.calendar = calendar
+            formatter.setLocalizedDateFormatFromTemplate("MMMMd")
+            return "\(every ?? "Annually") on \(formatter.string(from: startDate))"
+        }
+    }
+
+    /// "on day 24", "on the fourth Thursday", or "on the last Thursday" for `startDate`.
+    func monthlyPatternTitle(_ pattern: MeetingMonthlyPattern, startDate: Date, calendar: Calendar = .current) -> String {
+        let position = MonthlyWeekdayPosition(of: startDate, calendar: calendar)
+        switch Self.resolved(pattern, for: position) {
+        case .dayOfMonth:
+            return "on day \(calendar.component(.day, from: startDate))"
+        case .weekdayOfMonth:
+            return "on the \(position.ordinalName) \(position.weekday.name(calendar: calendar))"
+        case .lastWeekdayOfMonth:
+            return "on the last \(position.weekday.name(calendar: calendar))"
+        }
+    }
+
+    /// The pattern the start date can actually satisfy. Moving the start can invalidate the chosen
+    /// one (a fifth weekday has no ordinal rule; a non-final weekday isn't "last"), so fall back to
+    /// the other weekday form, keeping the rule consistent with the first meeting.
+    private static func resolved(_ pattern: MeetingMonthlyPattern, for position: MonthlyWeekdayPosition) -> MeetingMonthlyPattern {
+        switch pattern {
+        case .dayOfMonth:
+            return .dayOfMonth
+        case .weekdayOfMonth:
+            return position.supportsOrdinal ? .weekdayOfMonth : .lastWeekdayOfMonth
+        case .lastWeekdayOfMonth:
+            return position.isLast ? .lastWeekdayOfMonth : .weekdayOfMonth
+        }
+    }
+
+    /// Monthly choices Google offers for this start date.
+    static func monthlyPatterns(startDate: Date, calendar: Calendar = .current) -> [MeetingMonthlyPattern] {
+        let position = MonthlyWeekdayPosition(of: startDate, calendar: calendar)
+        var patterns: [MeetingMonthlyPattern] = [.dayOfMonth]
+        if position.supportsOrdinal {
+            patterns.append(.weekdayOfMonth)
+        }
+        if position.isLast {
+            patterns.append(.lastWeekdayOfMonth)
+        }
+        return patterns
+    }
+}
+
+
+// Kept in an extension so the struct keeps its memberwise initializer.
+extension MeetingRecurrence {
+    /// Parses a Google RRULE line. Returns nil for rules this editor can't represent faithfully
+    /// (e.g. BYMONTH, BYSETPOS, several monthly days), so callers can keep them untouched.
+    init?(rule: String, startDate: Date, defaultEndDate: Date, calendar: Calendar = .current) {
+        guard rule.hasPrefix("RRULE:") else {
+            return nil
+        }
+        self.init(endDate: defaultEndDate)
+        var byDay: [String] = []
+        for part in rule.dropFirst("RRULE:".count).split(separator: ";") {
+            let pieces = part.split(separator: "=", maxSplits: 1).map(String.init)
+            guard pieces.count == 2 else {
+                return nil
+            }
+            let (key, value) = (pieces[0].uppercased(), pieces[1].uppercased())
+            switch key {
+            case "FREQ":
+                guard let parsed = MeetingRecurrenceFrequency(rawValue: value), parsed != .none else {
+                    return nil
+                }
+                frequency = parsed
+            case "INTERVAL":
+                guard let parsed = Int(value), Self.intervalRange.contains(parsed) else {
+                    return nil
+                }
+                interval = parsed
+            case "BYDAY":
+                byDay = value.split(separator: ",").map(String.init)
+            case "COUNT":
+                guard let parsed = Int(value), Self.occurrenceRange.contains(parsed) else {
+                    return nil
+                }
+                end = .afterOccurrences
+                occurrenceCount = parsed
+            case "UNTIL":
+                guard let parsed = Self.untilDate(from: value, calendar: calendar) else {
+                    return nil
+                }
+                end = .onDate
+                endDate = parsed
+            case "WKST":
+                // Only affects multi-week intervals' week boundaries; Google defaults it too.
+                break
+            default:
+                return nil
+            }
+        }
+        guard repeats, applyByDay(byDay, startDate: startDate, calendar: calendar) else {
+            return nil
+        }
+    }
+
+    /// Maps BYDAY onto the editor's options. False when the combination isn't representable.
+    private mutating func applyByDay(_ byDay: [String], startDate: Date, calendar: Calendar) -> Bool {
+        guard !byDay.isEmpty else {
+            return true
+        }
+        switch frequency {
+        case .weekly:
+            let days = byDay.compactMap(MeetingWeekday.init(code:))
+            guard days.count == byDay.count else {
+                return false
+            }
+            weekdays = Set(days)
+            return true
+        case .monthly:
+            // The rule must describe the start's own weekday position, since it's derived from it.
+            let position = MonthlyWeekdayPosition(of: startDate, calendar: calendar)
+            guard byDay.count == 1 else {
+                return false
+            }
+            if byDay[0] == "-1\(position.weekday.code)", position.isLast {
+                monthlyPattern = .lastWeekdayOfMonth
+                return true
+            }
+            if byDay[0] == "\(position.ordinal)\(position.weekday.code)", position.supportsOrdinal {
+                monthlyPattern = .weekdayOfMonth
+                return true
+            }
+            return false
+        case .none, .daily, .yearly:
+            return false
+        }
     }
 }
 
@@ -120,8 +455,16 @@ struct MeetingDraft: Equatable {
     var notes = ""
     var addsGoogleMeet = true
     var sendsInvitations = true
-    var recurrence: MeetingRecurrence
+    /// Read-only so changes go through `setRecurrence(_:)`, which tracks whether an existing
+    /// series' rule was replaced.
+    private(set) var recurrence: MeetingRecurrence
     var timeZone: TimeZone = .current
+    /// `recurrence` lines of the series being edited, kept so EXDATE/RDATE exceptions survive a
+    /// rule change and an unsupported rule can be left exactly as it was.
+    private(set) var originalRecurrenceLines: [String] = []
+    /// True while an existing rule this editor can't represent is left untouched.
+    private(set) var keepsOriginalRecurrence = false
+    private var originalRule: String?
 
     /// Defaults to the next half hour for 30 minutes, matching Google Calendar's quick-create.
     init(now: Date = Date(), calendar: Calendar = .current) {
@@ -150,7 +493,56 @@ struct MeetingDraft: Equatable {
             .map { MeetingRoom(email: $0.email, name: $0.name) }
         location = event.location ?? ""
         notes = event.notes ?? ""
-        recurrence = MeetingRecurrence(endDate: calendar.date(byAdding: .month, value: 1, to: startDate) ?? startDate)
+        let defaultEndDate = calendar.date(byAdding: .month, value: 1, to: startDate) ?? startDate
+        originalRecurrenceLines = event.recurrence
+        let rules = event.recurrence.filter { $0.hasPrefix("RRULE:") }
+        if rules.isEmpty {
+            recurrence = MeetingRecurrence(endDate: defaultEndDate)
+        } else if rules.count == 1,
+                  let parsed = MeetingRecurrence(rule: rules[0], startDate: startDate, defaultEndDate: defaultEndDate, calendar: calendar) {
+            recurrence = parsed
+        } else {
+            recurrence = MeetingRecurrence(endDate: defaultEndDate)
+            keepsOriginalRecurrence = true
+        }
+        originalRule = recurrence.rule(startDate: startDate, isAllDay: isAllDay, calendar: calendar)
+    }
+
+    /// Applies a preset or Custom rule, replacing any rule the editor couldn't represent.
+    mutating func setRecurrence(_ newRecurrence: MeetingRecurrence) {
+        recurrence = newRecurrence
+        keepsOriginalRecurrence = false
+    }
+
+    /// The Google Calendar repeat preset choices for the current start date.
+    func recurrencePresets(calendar: Calendar = .current) -> [MeetingRecurrence] {
+        MeetingRecurrence.presets(startDate: startDate, endDate: recurrence.endDate, calendar: calendar)
+    }
+
+    var recurrenceSummary: String {
+        keepsOriginalRecurrence ? "Custom rule from Google Calendar" : recurrence.summary(startDate: startDate)
+    }
+
+    /// Rule lines for a new meeting.
+    func recurrenceLinesForInsert(calendar: Calendar = .current) -> [String]? {
+        recurrence.rule(startDate: startDate, isAllDay: isAllDay, calendar: calendar).map { [$0] }
+    }
+
+    /// Rule lines for an update, or nil to leave the event's recurrence untouched. Exceptions
+    /// (EXDATE/RDATE) are kept when the rule changes, so deleted occurrences stay deleted.
+    func recurrenceLinesForUpdate(calendar: Calendar = .current) -> [String]? {
+        guard !keepsOriginalRecurrence else {
+            return nil
+        }
+        let newRule = recurrence.rule(startDate: startDate, isAllDay: isAllDay, calendar: calendar)
+        guard newRule != originalRule else {
+            return nil
+        }
+        guard let newRule else {
+            // Empty array turns the series back into a single meeting.
+            return []
+        }
+        return [newRule] + originalRecurrenceLines.filter { !$0.hasPrefix("RRULE:") }
     }
 
     var trimmedTitle: String {

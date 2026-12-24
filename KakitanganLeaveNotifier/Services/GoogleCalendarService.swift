@@ -182,6 +182,10 @@ struct GoogleCalendarEvent: Identifiable, Equatable {
     let organizerEmail: String?
     let attendees: [GoogleCalendarAttendee]
     let ownerEmail: String
+    /// Set on an occurrence of a repeating meeting; identifies the series' parent event.
+    let recurringEventID: String?
+    /// RRULE/EXDATE/RDATE lines. Only the series' parent event carries these.
+    let recurrence: [String]
 
     var attendeeEmails: [String] {
         attendees.map(\.email)
@@ -529,6 +533,22 @@ final class GoogleCalendarService {
         return updated
     }
 
+    /// Loads a single event by ID, e.g. the parent of a repeating series so its rule can be edited.
+    func fetchEvent(id: String, ownerEmail: String, accessToken: String) async throws -> GoogleCalendarEvent {
+        guard let encodedEventID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "https://www.googleapis.com/calendar/v3/calendars/primary/events/\(encodedEventID)") else {
+            throw NotifierError.googleCalendarRequestFailed
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let response: GoogleCalendarEventResponse = try await decodedResponse(for: request, failure: .googleCalendarRequestFailed)
+        guard let event = response.event(ownerEmail: ownerEmail) else {
+            throw NotifierError.googleCalendarResponseDecodingFailed("The meeting series did not include usable dates.")
+        }
+        return event
+    }
+
     /// Updates an event created by the connected account while preserving fields not exposed by the editor.
     func updateEvent(_ event: GoogleCalendarEvent, with draft: MeetingDraft, accessToken: String) async throws -> GoogleCalendarEvent {
         guard event.canEdit,
@@ -752,6 +772,8 @@ private struct GoogleCalendarEventResponse: Decodable {
     let organizer: GoogleCalendarPerson?
     let attendees: [GoogleCalendarPerson]?
     let originalStartTime: GoogleCalendarEventDate?
+    let recurringEventId: String?
+    let recurrence: [String]?
 
     func event(ownerEmail: String) -> GoogleCalendarEvent? {
         let isCancelled = status == "cancelled"
@@ -771,6 +793,8 @@ private struct GoogleCalendarEventResponse: Decodable {
             organizerEmail: organizer?.email,
             attendees: attendees?.compactMap { $0.attendee } ?? [],
             ownerEmail: ownerEmail,
+            recurringEventID: recurringEventId,
+            recurrence: recurrence ?? [],
         )
     }
 }
@@ -888,7 +912,7 @@ private struct GoogleCalendarEventInsert: Encodable {
         let allAttendees = draft.guestEmails.map { Attendee(email: $0, resource: nil) }
             + draft.rooms.map { Attendee(email: $0.email, resource: true) }
         attendees = allAttendees.isEmpty ? nil : allAttendees
-        recurrence = draft.recurrence.rule(isAllDay: draft.isAllDay, calendar: calendar).map { [$0] }
+        recurrence = draft.recurrenceLinesForInsert(calendar: calendar)
         conferenceData = draft.addsGoogleMeet
             ? ConferenceData(createRequest: CreateRequest(
                 requestId: UUID().uuidString,
@@ -910,8 +934,8 @@ private struct GoogleCalendarEventInsert: Encodable {
 }
 
 
-/// Fields exposed by the app's editor. Omitting recurrence and conference data preserves existing
-/// Google Calendar settings that this editor does not yet manage.
+/// Fields exposed by the app's editor. Conference data is omitted so the existing Meet link stays,
+/// and recurrence is only sent when the rule changed (nil is omitted from the JSON).
 private struct GoogleCalendarEventUpdate: Encodable {
     let summary: String
     let description: String?
@@ -919,6 +943,7 @@ private struct GoogleCalendarEventUpdate: Encodable {
     let start: EventTime
     let end: EventTime
     let attendees: [Attendee]
+    let recurrence: [String]?
 
     struct EventTime: Encodable {
         let date: String?
@@ -948,6 +973,7 @@ private struct GoogleCalendarEventUpdate: Encodable {
         }
         attendees = draft.guestEmails.map { Attendee(email: $0, resource: nil) }
             + draft.rooms.map { Attendee(email: $0.email, resource: true) }
+        recurrence = draft.recurrenceLinesForUpdate(calendar: calendar)
     }
 
     private static let rfc3339Formatter: ISO8601DateFormatter = {

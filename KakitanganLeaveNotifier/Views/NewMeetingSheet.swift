@@ -23,6 +23,12 @@ struct NewMeetingSheet: View {
     @State private var isCheckingAvailability = false
     @State private var availabilityError: String?
     @State private var createError: String?
+    /// Parent event of the repeating series being edited; edits target it so they cover every
+    /// occurrence. Nil for new or single meetings.
+    @State private var seriesEvent: GoogleCalendarEvent?
+    @State private var isLoadingSeries = false
+    @State private var seriesLoadError: String?
+    @State private var isEditingCustomRepeat = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -61,6 +67,36 @@ struct NewMeetingSheet: View {
         .task {
             await suggestions.prepare(upcomingEvents: model.calendarEvents)
         }
+        .task {
+            await loadSeriesIfNeeded()
+        }
+        .sheet(isPresented: $isEditingCustomRepeat) {
+            CustomRepeatSheet(recurrence: draft.recurrence, startDate: draft.startDate) { recurrence in
+                draft.setRecurrence(recurrence)
+            }
+        }
+    }
+
+    /// The event saves are sent to: the series parent when editing a repeating meeting.
+    private var targetEvent: GoogleCalendarEvent? {
+        seriesEvent ?? event
+    }
+
+    /// Opening one occurrence of a repeating meeting edits the whole series, so load the parent
+    /// event and show its dates and rule instead of the clicked occurrence.
+    private func loadSeriesIfNeeded() async {
+        guard let event, event.recurringEventID != nil, seriesEvent == nil else {
+            return
+        }
+        isLoadingSeries = true
+        defer { isLoadingSeries = false }
+        do {
+            let series = try await model.meetingSeries(for: event)
+            seriesEvent = series
+            draft = MeetingDraft(event: series)
+        } catch {
+            seriesLoadError = "The meeting series could not be loaded: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - When
@@ -72,41 +108,59 @@ struct NewMeetingSheet: View {
         MeetingDateRow(title: "Starts", selection: startBinding, elements: dateElements)
         MeetingDateRow(title: "Ends", selection: $draft.endDate, elements: dateElements)
 
-        Picker("Repeat", selection: $draft.recurrence.frequency) {
-            ForEach(MeetingRecurrenceFrequency.allCases) { frequency in
-                Text(frequency.title).tag(frequency)
-            }
-        }
+        repeatControls
+    }
 
-        if draft.recurrence.repeats {
-            HStack(spacing: 12) {
-                Picker("Ends", selection: $draft.recurrence.end) {
-                    ForEach(MeetingRecurrenceEnd.allCases) { end in
-                        Text(end.title).tag(end)
+    /// Google Calendar–style Repeat menu: start-date presets plus a Custom dialog.
+    @ViewBuilder
+    private var repeatControls: some View {
+        HStack(spacing: 12) {
+            Text("Repeat")
+            Menu {
+                Button("Does not repeat") {
+                    draft.setRecurrence(MeetingRecurrence(endDate: draft.recurrence.endDate))
+                }
+                ForEach(Array(draft.recurrencePresets().enumerated()), id: \.offset) { _, preset in
+                    Button(preset.summary(startDate: draft.startDate)) {
+                        draft.setRecurrence(preset)
                     }
                 }
-                .fixedSize()
-
-                switch draft.recurrence.end {
-                case .never:
-                    EmptyView()
-                case .onDate:
-                    LeaveDateField(
-                        selection: $draft.recurrence.endDate,
-                        elements: .yearMonthDay,
-                        accessibilityLabel: "Repeat end date",
-                    )
-                    .fixedSize()
-                    .leaveInputField()
-                case .afterOccurrences:
-                    Stepper(
-                        "\(draft.recurrence.occurrenceCount) occurrence\(draft.recurrence.occurrenceCount == 1 ? "" : "s")",
-                        value: $draft.recurrence.occurrenceCount,
-                        in: MeetingRecurrence.occurrenceRange,
-                    )
+                Divider()
+                Button("Custom…") {
+                    isEditingCustomRepeat = true
                 }
+            } label: {
+                Text(draft.recurrenceSummary)
             }
-            .leaveTransition()
+            .fixedSize()
+            .disabled(isLoadingSeries)
+            .accessibilityLabel("Repeat")
+        }
+
+        seriesStatus
+    }
+
+    @ViewBuilder
+    private var seriesStatus: some View {
+        if isLoadingSeries {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading the meeting series…")
+                    .font(.caption)
+                    .foregroundStyle(Color.leaveMuted)
+            }
+        } else if let seriesLoadError {
+            Text(seriesLoadError)
+                .font(.caption)
+                .foregroundStyle(Color.leaveOrange)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if seriesEvent != nil {
+            Text(draft.keepsOriginalRecurrence
+                ? "Editing all events in this series. Dates show the first meeting. Its repeat rule was set in Google Calendar and is kept unless you choose a new one."
+                : "Editing all events in this series. Dates show the first meeting.")
+                .font(.caption)
+                .foregroundStyle(Color.leaveMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -385,15 +439,15 @@ struct NewMeetingSheet: View {
             }
             .buttonStyle(.liquidGlassProminent)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(isSaving || draft.validationMessage() != nil)
+            .disabled(isSaving || isLoadingSeries || seriesLoadError != nil || draft.validationMessage() != nil)
             .help(event == nil ? "Create meeting (⌘↩)" : "Save meeting changes (⌘↩)")
         }
         .leaveAnimation(value: createError ?? draft.validationMessage())
     }
 
     private var isSaving: Bool {
-        if let event {
-            return model.updatingEventIDs.contains(event.id)
+        if let targetEvent {
+            return model.updatingEventIDs.contains(targetEvent.id)
         }
         return model.isCreatingMeeting
     }
@@ -414,8 +468,8 @@ struct NewMeetingSheet: View {
         createError = nil
         Task {
             let didSave: Bool
-            if let event {
-                didSave = await model.updateMeeting(event, with: draft)
+            if let targetEvent {
+                didSave = await model.updateMeeting(targetEvent, with: draft)
             } else {
                 didSave = await model.createMeeting(draft)
             }
@@ -521,5 +575,216 @@ private struct GuestAvailabilityBadge: View {
         case .unknown:
             return .leaveMuted
         }
+    }
+}
+
+
+/// Google Calendar's "Custom recurrence" dialog: interval and unit, weekly days, monthly pattern,
+/// and how the series ends. Changes apply only when Done is pressed.
+private struct CustomRepeatSheet: View {
+    let startDate: Date
+    let onDone: (MeetingRecurrence) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var recurrence: MeetingRecurrence
+    private let calendar = Calendar.current
+
+    init(recurrence: MeetingRecurrence, startDate: Date, onDone: @escaping (MeetingRecurrence) -> Void) {
+        self.startDate = startDate
+        self.onDone = onDone
+        _recurrence = State(initialValue: recurrence.customSeed(startDate: startDate))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Custom recurrence")
+                .font(.headline)
+                .foregroundStyle(Color.leaveInk)
+
+            intervalRow
+
+            switch recurrence.frequency {
+            case .weekly:
+                weekdayRow
+            case .monthly:
+                monthlyRow
+            case .none, .daily, .yearly:
+                EmptyView()
+            }
+
+            endRows
+
+            if let validationMessage {
+                Label(validationMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.leaveOrange)
+            }
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .buttonStyle(.liquidGlass)
+                .keyboardShortcut(.cancelAction)
+
+                Button("Done") {
+                    onDone(recurrence)
+                    dismiss()
+                }
+                .buttonStyle(.liquidGlassProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(validationMessage != nil)
+            }
+        }
+        .padding(24)
+        .frame(width: 400)
+        .background(LeaveBackdrop())
+    }
+
+    private var intervalRow: some View {
+        HStack(spacing: 10) {
+            Text("Repeat every")
+            Stepper(value: $recurrence.interval, in: MeetingRecurrence.intervalRange) {
+                Text("\(recurrence.interval)")
+                    .monospacedDigit()
+                    .frame(minWidth: 20)
+            }
+            .fixedSize()
+            Picker("Unit", selection: frequencyBinding) {
+                ForEach(MeetingRecurrenceFrequency.repeating) { frequency in
+                    Text(frequency.unitTitle(count: recurrence.interval)).tag(frequency)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+    }
+
+    /// Switching unit seeds the options Google would preselect for the new unit.
+    private var frequencyBinding: Binding<MeetingRecurrenceFrequency> {
+        Binding(
+            get: { recurrence.frequency },
+            set: { frequency in
+                recurrence.frequency = frequency
+                if frequency == .weekly, recurrence.weekdays.isEmpty {
+                    recurrence.weekdays = [MeetingWeekday(of: startDate, calendar: calendar)]
+                }
+                if frequency == .monthly, !monthlyPatterns.contains(recurrence.monthlyPattern) {
+                    recurrence.monthlyPattern = .dayOfMonth
+                }
+            },
+        )
+    }
+
+    private var weekdayRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Repeat on")
+                .font(.subheadline)
+                .foregroundStyle(Color.leaveMuted)
+            HStack(spacing: 6) {
+                ForEach(orderedWeekdays) { weekday in
+                    weekdayToggle(weekday)
+                }
+            }
+        }
+    }
+
+    private func weekdayToggle(_ weekday: MeetingWeekday) -> some View {
+        let isSelected = recurrence.weekdays.contains(weekday)
+        return Button {
+            // Like Google, at least one day must stay selected.
+            if isSelected, recurrence.weekdays.count > 1 {
+                recurrence.weekdays.remove(weekday)
+            } else {
+                recurrence.weekdays.insert(weekday)
+            }
+        } label: {
+            Text(weekday.initial(calendar: calendar))
+                .font(.caption.weight(.semibold))
+                .frame(width: 28, height: 28)
+                .foregroundStyle(isSelected ? Color.white : Color.leaveInk)
+                .background(Circle().fill(isSelected ? Color.leaveAccent : Color.leaveInputFill))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(weekday.name(calendar: calendar))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    /// Week starts on the user's first weekday, as in Google Calendar.
+    private var orderedWeekdays: [MeetingWeekday] {
+        (0..<7).compactMap { offset in
+            MeetingWeekday(rawValue: (calendar.firstWeekday - 1 + offset) % 7 + 1)
+        }
+    }
+
+    private var monthlyPatterns: [MeetingMonthlyPattern] {
+        MeetingRecurrence.monthlyPatterns(startDate: startDate, calendar: calendar)
+    }
+
+    private var monthlyRow: some View {
+        Picker("Monthly", selection: $recurrence.monthlyPattern) {
+            ForEach(monthlyPatterns, id: \.self) { pattern in
+                Text("Monthly " + recurrence.monthlyPatternTitle(pattern, startDate: startDate, calendar: calendar))
+                    .tag(pattern)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
+    }
+
+    private var endRows: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Ends")
+                .font(.subheadline)
+                .foregroundStyle(Color.leaveMuted)
+
+            endRow(.never) {
+                Text("Never")
+            }
+            endRow(.onDate) {
+                Text("On")
+                LeaveDateField(
+                    selection: $recurrence.endDate,
+                    elements: .yearMonthDay,
+                    accessibilityLabel: "Repeat end date",
+                )
+                .fixedSize()
+                .leaveInputField()
+                .disabled(recurrence.end != .onDate)
+            }
+            endRow(.afterOccurrences) {
+                Text("After")
+                Stepper(
+                    "\(recurrence.occurrenceCount) occurrence\(recurrence.occurrenceCount == 1 ? "" : "s")",
+                    value: $recurrence.occurrenceCount,
+                    in: MeetingRecurrence.occurrenceRange,
+                )
+                .disabled(recurrence.end != .afterOccurrences)
+            }
+        }
+    }
+
+    /// One radio option with its inline input, like Google's Ends group.
+    private func endRow<Content: View>(_ end: MeetingRecurrenceEnd, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                recurrence.end = end
+            } label: {
+                Image(systemName: recurrence.end == end ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(Color.leaveAccent)
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(recurrence.end == end ? .isSelected : [])
+            content()
+        }
+    }
+
+    private var validationMessage: String? {
+        if recurrence.end == .onDate,
+           calendar.startOfDay(for: recurrence.endDate) < calendar.startOfDay(for: startDate) {
+            return "The end date must be on or after the first meeting."
+        }
+        return nil
     }
 }
