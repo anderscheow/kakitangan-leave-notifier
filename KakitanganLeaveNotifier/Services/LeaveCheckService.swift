@@ -92,6 +92,11 @@ struct LeaveCheckService {
 enum BackgroundCheckRunner {
     static func run() async {
         let configuration = ConfigurationStore().load()
+        // An unsaved setup has no accounts; report failure instead of indexing an empty list.
+        guard configuration.isComplete else {
+            try? await NotificationService.shared.sendFailure()
+            return
+        }
         do {
             let keychainStore = KeychainStore()
             let passwords = try Dictionary(uniqueKeysWithValues: configuration.accounts.map { account in

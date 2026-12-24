@@ -37,6 +37,12 @@ struct MonitoredAccount: Identifiable, Equatable {
     var monitoredEmails: [MonitoredEmail]
     var managedEmployees: [ManagedEmployee]
     var employeeLoadError: String?
+    /// Whether Keychain holds a password for the current `accountEmail`, so the UI can tell if
+    /// employees can be loaded without querying Keychain on every render.
+    var hasSavedPassword: Bool
+    /// Set once the managed-employee fetch succeeds, so an account that genuinely manages nobody
+    /// isn't refetched every time the picker appears.
+    var hasLoadedEmployees: Bool
 
     init(
         id: UUID = UUID(),
@@ -45,6 +51,8 @@ struct MonitoredAccount: Identifiable, Equatable {
         monitoredEmails: [MonitoredEmail] = [],
         managedEmployees: [ManagedEmployee] = [],
         employeeLoadError: String? = nil,
+        hasSavedPassword: Bool = false,
+        hasLoadedEmployees: Bool = false,
     ) {
         self.id = id
         self.accountEmail = accountEmail
@@ -52,6 +60,21 @@ struct MonitoredAccount: Identifiable, Equatable {
         self.monitoredEmails = monitoredEmails
         self.managedEmployees = managedEmployees
         self.employeeLoadError = employeeLoadError
+        self.hasSavedPassword = hasSavedPassword
+        self.hasLoadedEmployees = hasLoadedEmployees
+    }
+
+    var normalizedAccountEmail: String {
+        accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    var hasValidAccountEmail: Bool {
+        normalizedAccountEmail.contains("@")
+    }
+
+    /// Employees can only be fetched once there is a usable email and a password to log in with.
+    var canLoadEmployees: Bool {
+        hasValidAccountEmail && (!password.isEmpty || hasSavedPassword)
     }
 }
 
@@ -344,8 +367,18 @@ final class AppModel: ObservableObject {
                 ? "Settings saved. Automatic leave checks are disabled."
                 : "Settings saved securely."
         } catch {
-            statusMessage = error.localizedDescription
+            showConfigurationError(error)
         }
+    }
+
+    /// Shows a configuration error and, when it belongs to one account, jumps to that account so
+    /// the person can see which login needs fixing instead of guessing among several.
+    private func showConfigurationError(_ error: Error) {
+        if case let .invalidAccount(id, _, _) = error as? NotifierError {
+            selectedAccountID = id
+            settingsSection = .account
+        }
+        statusMessage = error.localizedDescription
     }
 
     /// Opens settings on `section`, so links from the dashboard land on the relevant tab.
@@ -452,10 +485,25 @@ final class AppModel: ObservableObject {
     /// Loads the managed-employee list only if it hasn't been fetched yet. Used to populate the
     /// picker automatically when the settings screen appears without re-hitting the API each time.
     func loadManagedEmployeesIfNeeded() async {
-        guard let selectedAccount, selectedAccount.managedEmployees.isEmpty, !isLoadingEmployees else {
+        guard let selectedAccount, !selectedAccount.hasLoadedEmployees, !isLoadingEmployees else {
             return
         }
         await loadManagedEmployees()
+    }
+
+    /// Why the employee picker can't load yet, or nil when it can. Shown as guidance rather than
+    /// an error, because a blank or half-typed login is a normal state while setting up.
+    var managedEmployeesPrompt: String? {
+        guard let selectedAccount else {
+            return nil
+        }
+        if !selectedAccount.canLoadEmployees {
+            return "No password is saved for this account. Click Change password above to sign in again."
+        }
+        if !selectedAccount.hasLoadedEmployees, selectedAccount.employeeLoadError == nil, !isLoadingEmployees {
+            return "Click Refresh to load employees."
+        }
+        return nil
     }
 
     /// Logs in with the saved account and fetches the people this account manages, dropping anyone
@@ -464,27 +512,26 @@ final class AppModel: ObservableObject {
         guard !isLoadingEmployees else {
             return
         }
+        // The picker shows `managedEmployeesPrompt` for these cases, so there is nothing to report.
+        guard let selected = selectedAccount, selected.canLoadEmployees else {
+            return
+        }
         isLoadingEmployees = true
         updateSelectedAccount { $0.employeeLoadError = nil }
         defer { isLoadingEmployees = false }
 
-        let account = selectedAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !account.isEmpty else {
-            updateSelectedAccount { $0.employeeLoadError = NotifierError.invalidAccountEmail.localizedDescription }
-            return
-        }
+        let accountEmail = selected.normalizedAccountEmail
         do {
-            let secret = selectedAccount?.password.isEmpty == false ? selectedAccount?.password ?? "" : try keychainStore.password(account: account)
+            let secret = selected.password.isEmpty ? try keychainStore.password(account: accountEmail) : selected.password
             let client = KakitanganAPIClient()
-            let token = try await client.login(accountEmail: account, password: secret)
-            let employees = try await client.fetchManagedEmployees(token: token)
-            updateSelectedAccount {
+            let token = try await client.login(accountEmail: accountEmail, password: secret)
+            let employees = Self.activeEmployees(from: try await client.fetchManagedEmployees(token: token))
+            updateAccount(id: selected.id, ifEmailIs: accountEmail) {
                 $0.managedEmployees = employees
-                    .filter { !$0.isTerminated }
-                    .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+                $0.hasLoadedEmployees = true
             }
         } catch {
-            updateSelectedAccount { $0.employeeLoadError = error.localizedDescription }
+            updateAccount(id: selected.id, ifEmailIs: accountEmail) { $0.employeeLoadError = error.localizedDescription }
         }
     }
 
@@ -541,11 +588,63 @@ final class AppModel: ObservableObject {
         selectedAccountID = id
     }
 
-    func addAccount() {
-        let account = MonitoredAccount(accountEmail: "")
+    /// Signs in to Kakitangan with the given credentials and only adds the account if login
+    /// succeeds, so blank or broken accounts never enter the list and block saving. The managed
+    /// employee list is fetched with the same token so people can be picked straight away.
+    func addAccount(email: String, password: String) async throws {
+        let accountEmail = normalized(email)
+        guard accountEmail.contains("@") else {
+            throw NotifierError.invalidAccountEmail
+        }
+        guard !password.isEmpty else {
+            throw NotifierError.passwordNotConfigured
+        }
+        guard !accounts.contains(where: { normalized($0.accountEmail) == accountEmail }) else {
+            throw NotifierError.duplicateAccount
+        }
+
+        var account = MonitoredAccount(accountEmail: accountEmail)
+        try await signIn(&account, password: password)
         accounts.append(account)
         selectedAccountID = account.id
-        statusMessage = "New account added. Enter its login details and people to monitor."
+        statusMessage = "Signed in as \(accountEmail). Select people to monitor, then save."
+    }
+
+    /// Verifies a new password for the selected account by logging in with it. The password stays
+    /// in memory and reaches Keychain on Save, like every other settings change.
+    func changeSelectedAccountPassword(to password: String) async throws {
+        guard let selected = selectedAccount else {
+            return
+        }
+        guard !password.isEmpty else {
+            throw NotifierError.passwordNotConfigured
+        }
+        var account = selected
+        try await signIn(&account, password: password)
+        updateAccount(id: selected.id, ifEmailIs: selected.normalizedAccountEmail) { $0 = account }
+        statusMessage = "Password verified for \(selected.normalizedAccountEmail). Click Save to store it."
+    }
+
+    /// Logs in (throwing if the credentials are rejected), then stores the password and refreshes
+    /// the managed-employee list on `account`. A failed employee fetch doesn't undo the login; the
+    /// picker shows it with a Try again button.
+    private func signIn(_ account: inout MonitoredAccount, password: String) async throws {
+        let client = KakitanganAPIClient()
+        let token = try await client.login(accountEmail: account.normalizedAccountEmail, password: password)
+        account.password = password
+        account.employeeLoadError = nil
+        do {
+            account.managedEmployees = Self.activeEmployees(from: try await client.fetchManagedEmployees(token: token))
+            account.hasLoadedEmployees = true
+        } catch {
+            account.employeeLoadError = error.localizedDescription
+        }
+    }
+
+    private static func activeEmployees(from employees: [ManagedEmployee]) -> [ManagedEmployee] {
+        employees
+            .filter { !$0.isTerminated }
+            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
     func removeSelectedAccount() {
@@ -556,18 +655,6 @@ final class AppModel: ObservableObject {
         accounts.remove(at: selectedAccountIndex)
         selectedAccountID = accounts[min(selectedAccountIndex, accounts.count - 1)].id
         statusMessage = "Account removed."
-    }
-
-    func updateSelectedAccountEmail(_ email: String) {
-        updateSelectedAccount {
-            $0.accountEmail = email
-            $0.managedEmployees = []
-            $0.employeeLoadError = nil
-        }
-    }
-
-    func updateSelectedPassword(_ password: String) {
-        updateSelectedAccount { $0.password = password }
     }
 
     func updateGoogleCalendarLookAheadDays(_ days: Int) {
@@ -596,6 +683,16 @@ final class AppModel: ObservableObject {
             return
         }
         update(&accounts[selectedAccountIndex])
+    }
+
+    /// Applies an async result only if the account still has the email it was fetched for, so a
+    /// slow response can't land on an account whose login was edited meanwhile.
+    private func updateAccount(id: UUID, ifEmailIs email: String, _ update: (inout MonitoredAccount) -> Void) {
+        guard let index = accounts.firstIndex(where: { $0.id == id }),
+              accounts[index].normalizedAccountEmail == email else {
+            return
+        }
+        update(&accounts[index])
     }
 
     func addNotificationTime() {
@@ -679,7 +776,7 @@ final class AppModel: ObservableObject {
             // hold the spinner or defer the status message. The background runner still awaits.
             Task { try? await NotificationService.shared.send(report: report) }
         } catch {
-            statusMessage = error.localizedDescription
+            showConfigurationError(error)
         }
     }
 
@@ -697,7 +794,7 @@ final class AppModel: ObservableObject {
             needsScheduleRefresh = false
             statusMessage = "Automatic leave checks are enabled."
         } catch {
-            statusMessage = error.localizedDescription
+            showConfigurationError(error)
         }
     }
 
@@ -726,8 +823,7 @@ final class AppModel: ObservableObject {
             let user = try await service.signIn(presenting: NSApp.oauthPresentationWindow)
             googleCalendar.clientID = GoogleCalendarConfiguration.bundleClientID
             googleCalendar.ownerEmail = service.ownerEmail(for: user)
-            let configuration = try persistConfiguration(requiresPassword: false)
-            googleCalendar = configuration.googleCalendar
+            try persistGoogleCalendar()
             statusMessage = "Google Calendar connected for \(googleCalendar.ownerEmail)."
             await refreshCalendarEvents()
         } catch {
@@ -753,7 +849,7 @@ final class AppModel: ObservableObject {
             if googleCalendar.clientID != GoogleCalendarConfiguration.bundleClientID || googleCalendar.ownerEmail != ownerEmail {
                 googleCalendar.clientID = GoogleCalendarConfiguration.bundleClientID
                 googleCalendar.ownerEmail = ownerEmail
-                _ = try persistConfiguration(requiresPassword: false)
+                try persistGoogleCalendar()
             }
             let accessToken = try await service.accessToken(for: user)
             let events = try await service.fetchEvents(
@@ -965,7 +1061,7 @@ final class AppModel: ObservableObject {
                 googleCalendar.ownerEmail = ""
                 calendarEvents = []
                 calendarLastRefreshDate = nil
-                _ = try persistConfiguration(requiresPassword: false)
+                try persistGoogleCalendar()
                 statusMessage = "Google Calendar disconnected."
             } catch {
                 GoogleCalendarService().signOut()
@@ -996,17 +1092,28 @@ final class AppModel: ObservableObject {
                 id: $0.id,
                 accountEmail: $0.accountEmail,
                 monitoredEmails: monitoredEmails(from: $0.monitoredEmails),
+                hasSavedPassword: KeychainStore().hasPassword(account: $0.accountEmail),
             )
         }
     }
 
     private func makeConfiguration() throws -> NotifierConfiguration {
-        let accountConfigurations = try accounts.map { account in
-            try NotifierAccountConfiguration(
-                id: account.id,
-                accountEmail: account.accountEmail,
-                monitoredEmails: normalizedMonitoredEmails(for: account).map { $0.lowercased() },
-            )
+        let accountConfigurations = try accounts.enumerated().map { index, account in
+            do {
+                return try NotifierAccountConfiguration(
+                    id: account.id,
+                    accountEmail: account.accountEmail,
+                    monitoredEmails: normalizedMonitoredEmails(for: account).map { $0.lowercased() },
+                )
+            } catch {
+                // Every account is validated, so say which one failed rather than a bare message.
+                let email = account.accountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw NotifierError.invalidAccount(
+                    id: account.id,
+                    label: email.isEmpty ? "Account \(index + 1)" : email,
+                    reason: error.localizedDescription,
+                )
+            }
         }
         return try NotifierConfiguration(
             accounts: accountConfigurations,
@@ -1037,17 +1144,26 @@ final class AppModel: ObservableObject {
             let normalizedEmail = account.accountEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             try keychainStore.save(password: account.password, account: normalizedEmail)
         }
-        accounts = accounts.map {
-            MonitoredAccount(
-                id: $0.id,
-                accountEmail: $0.accountEmail,
-                monitoredEmails: $0.monitoredEmails,
-                managedEmployees: $0.managedEmployees,
-                employeeLoadError: $0.employeeLoadError,
-            )
+        // Passwords now live in Keychain, so drop them from memory.
+        accounts = accounts.map { account in
+            var saved = account
+            saved.hasSavedPassword = account.hasSavedPassword || !account.password.isEmpty
+            saved.password = ""
+            return saved
         }
         try configurationStore.save(configuration)
         return configuration
+    }
+
+    /// Saves only the Google Calendar section on top of the last saved setup, so connecting or
+    /// disconnecting Calendar never commits (or is blocked by) unsaved account edits. Before the
+    /// first setup is saved there is nothing to merge into; the in-memory value is saved with it.
+    private func persistGoogleCalendar() throws {
+        let saved = configurationStore.load()
+        guard saved.isComplete else {
+            return
+        }
+        try configurationStore.save(saved.replacingGoogleCalendar(googleCalendar))
     }
 
     private func loadSavedConfiguration() {

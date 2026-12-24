@@ -77,18 +77,6 @@ struct NotifierAccountConfiguration: Codable, Equatable, Identifiable {
         self.monitoredEmails = normalizedMonitoredEmails
     }
 
-    static let empty = NotifierAccountConfiguration(
-        uncheckedID: UUID(),
-        accountEmail: "",
-        monitoredEmails: [],
-    )
-
-    private init(uncheckedID: UUID, accountEmail: String, monitoredEmails: [String]) {
-        id = uncheckedID
-        self.accountEmail = accountEmail
-        self.monitoredEmails = monitoredEmails
-    }
-
     var isComplete: Bool {
         accountEmail.contains("@")
             && !monitoredEmails.isEmpty
@@ -136,8 +124,9 @@ struct NotifierConfiguration: Codable, Equatable {
     }
 
     static let empty = NotifierConfiguration(
-        uncheckedAccounts: [.empty],
-        selectedAccountID: NotifierAccountConfiguration.empty.id,
+        // No placeholder account: accounts are only created through the sign-in dialog.
+        uncheckedAccounts: [],
+        selectedAccountID: nil,
         daysAhead: 7,
         notificationTimes: [.defaultTime],
         runAtLogin: true,
@@ -167,6 +156,18 @@ struct NotifierConfiguration: Codable, Equatable {
         !accounts.isEmpty
             && accounts.allSatisfy(\.isComplete)
             && (0...365).contains(daysAhead)
+    }
+
+    func replacingGoogleCalendar(_ googleCalendar: GoogleCalendarConfiguration) -> NotifierConfiguration {
+        NotifierConfiguration(
+            uncheckedAccounts: accounts,
+            selectedAccountID: selectedAccountID,
+            daysAhead: daysAhead,
+            notificationTimes: notificationTimes,
+            runAtLogin: runAtLogin,
+            appVisibility: appVisibility,
+            googleCalendar: googleCalendar,
+        )
     }
 
     var hasAutomatedCheck: Bool {
@@ -247,6 +248,8 @@ final class ConfigurationStore {
 
 enum NotifierError: LocalizedError {
     case invalidAccountEmail
+    case duplicateAccount
+    case invalidAccount(id: UUID, label: String, reason: String)
     case invalidMonitoredEmails
     case invalidDaysAhead
     case invalidNotificationTimes
@@ -274,6 +277,10 @@ enum NotifierError: LocalizedError {
         switch self {
         case .invalidAccountEmail:
             return "Enter a valid Kakitangan login email."
+        case .duplicateAccount:
+            return "This Kakitangan account has already been added."
+        case let .invalidAccount(_, label, reason):
+            return "\(label): \(reason)"
         case .invalidMonitoredEmails:
             return "Enter at least one valid employee email to monitor."
         case .invalidDaysAhead:

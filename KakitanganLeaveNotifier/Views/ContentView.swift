@@ -74,7 +74,9 @@ private struct SettingsView: View {
                 case .account:
                     settingsTab {
                         AccountCard()
-                        MonitoredEmailsCard()
+                        if model.selectedAccount != nil {
+                            MonitoredEmailsCard()
+                        }
                     }
                 case .calendar:
                     settingsTab {
@@ -1056,6 +1058,7 @@ private struct OnDemandChecksCard: View {
 private struct AccountCard: View {
     @EnvironmentObject private var model: AppModel
     @State private var isConfirmingRemoval = false
+    @State private var credentialsMode: AccountCredentialsSheet.Mode?
 
     var body: some View {
         SurfaceCard {
@@ -1070,75 +1073,94 @@ private struct AccountCard: View {
                         .statusChip(.leaveAccent)
                 }
 
-                Picker("Account", selection: Binding(
-                    get: { model.selectedAccountID ?? model.accounts.first?.id },
-                    set: { id in
-                        if let id {
-                            model.selectAccount(id: id)
-                        }
-                    },
-                )) {
-                    ForEach(model.accounts) { account in
-                        Text(account.accountEmail.isEmpty ? "New account" : account.accountEmail)
-                            .tag(Optional(account.id))
-                    }
-                }
-                .pickerStyle(.menu)
-                .accessibilityLabel("Selected Kakitangan account")
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Login email")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Color.leaveInk)
-                    TextField("Login email", text: Binding(
-                        get: { model.selectedAccountEmail },
-                        set: { model.updateSelectedAccountEmail($0) },
-                    ), prompt: .leavePrompt("name@g2g.com"))
-                        .leaveInputField()
-                        .accessibilityLabel("Kakitangan login email")
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Password")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Color.leaveInk)
-                    SecureField("Password", text: Binding(
-                        get: { model.selectedAccount?.password ?? "" },
-                        set: { model.updateSelectedPassword($0) },
-                    ), prompt: .leavePrompt("Kakitangan password"))
-                        .leaveInputField()
-                        .accessibilityLabel("Kakitangan password")
-                    Text("Leave the password blank to keep the one already saved in Keychain.")
-                        .font(.caption)
+                if let account = model.selectedAccount {
+                    accountPicker
+                    passwordStatus(for: account)
+                } else {
+                    Text("No Kakitangan account yet. Add one to choose the people to monitor.")
+                        .font(.subheadline)
                         .foregroundStyle(Color.leaveMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                HStack(spacing: 10) {
-                    Button {
-                        model.addAccount()
-                    } label: {
-                        Label("Add account", systemImage: "plus")
-                    }
-                    .buttonStyle(.liquidGlass)
+                actions
+            }
+        }
+        .sheet(item: $credentialsMode) { mode in
+            AccountCredentialsSheet(mode: mode)
+        }
+    }
 
-                    Button(role: .destructive) {
-                        isConfirmingRemoval = true
-                    } label: {
-                        Label("Remove account", systemImage: "trash")
-                    }
-                    .buttonStyle(.liquidGlass)
-                    .disabled(model.accounts.count <= 1)
-                    .confirmationDialog(
-                        "Remove \(removalAccountName)?",
-                        isPresented: $isConfirmingRemoval,
-                    ) {
-                        Button("Remove account", role: .destructive) {
-                            model.removeSelectedAccount()
-                        }
-                    } message: {
-                        Text("This account and its monitored people stop being checked once you save.")
-                    }
+    private var accountPicker: some View {
+        Picker("Account", selection: Binding(
+            get: { model.selectedAccountID ?? model.accounts.first?.id },
+            set: { id in
+                if let id {
+                    model.selectAccount(id: id)
                 }
+            },
+        )) {
+            ForEach(model.accounts) { account in
+                Text(account.accountEmail).tag(Optional(account.id))
+            }
+        }
+        .pickerStyle(.menu)
+        .accessibilityLabel("Selected Kakitangan account")
+    }
+
+    /// Replaces the old password field: tells whether a password is available without showing it.
+    @ViewBuilder
+    private func passwordStatus(for account: MonitoredAccount) -> some View {
+        if !account.password.isEmpty {
+            Label("Password verified. It is saved to Keychain when you click Save.", systemImage: "checkmark.circle")
+                .font(.caption)
+                .foregroundStyle(Color.leaveMuted)
+        } else if account.hasSavedPassword {
+            Label("Password saved in Keychain.", systemImage: "lock")
+                .font(.caption)
+                .foregroundStyle(Color.leaveMuted)
+        } else {
+            Label("No saved password. Click Change password to sign in again.", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(Color.leaveOrange)
+        }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 10) {
+            Button {
+                credentialsMode = .add
+            } label: {
+                Label("Add account", systemImage: "plus")
+            }
+            .buttonStyle(.liquidGlass)
+
+            Button {
+                if let account = model.selectedAccount {
+                    credentialsMode = .changePassword(email: account.normalizedAccountEmail)
+                }
+            } label: {
+                Label("Change password", systemImage: "key")
+            }
+            .buttonStyle(.liquidGlass)
+            .disabled(model.selectedAccount == nil)
+
+            Button(role: .destructive) {
+                isConfirmingRemoval = true
+            } label: {
+                Label("Remove account", systemImage: "trash")
+            }
+            .buttonStyle(.liquidGlass)
+            .disabled(model.accounts.count <= 1)
+            .confirmationDialog(
+                "Remove \(removalAccountName)?",
+                isPresented: $isConfirmingRemoval,
+            ) {
+                Button("Remove account", role: .destructive) {
+                    model.removeSelectedAccount()
+                }
+            } message: {
+                Text("This account and its monitored people stop being checked once you save.")
             }
         }
     }
@@ -1149,6 +1171,144 @@ extension AccountCard {
     fileprivate var removalAccountName: String {
         let email = model.selectedAccountEmail
         return email.isEmpty ? "this account" : email
+    }
+}
+
+
+/// The only place Kakitangan credentials are entered. Both modes sign in before accepting the
+/// password, so the account list only ever holds logins that worked.
+private struct AccountCredentialsSheet: View {
+    enum Mode: Identifiable {
+        case add
+        case changePassword(email: String)
+
+        var id: String {
+            switch self {
+            case .add:
+                return "add"
+            case let .changePassword(email):
+                return "change-\(email)"
+            }
+        }
+    }
+
+    let mode: Mode
+
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var email = ""
+    @State private var password = ""
+    @State private var isSigningIn = false
+    @State private var errorMessage: String?
+
+    private var canSubmit: Bool {
+        !password.isEmpty && !isSigningIn && (!isAdding || email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@"))
+    }
+
+    private var isAdding: Bool {
+        if case .add = mode {
+            return true
+        }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            header
+
+            if isAdding {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Login email")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.leaveInk)
+                    TextField("Login email", text: $email, prompt: .leavePrompt("name@g2g.com"))
+                        .leaveInputField()
+                        .accessibilityLabel("Kakitangan login email")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(isAdding ? "Password" : "New password")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.leaveInk)
+                SecureField("Password", text: $password, prompt: .leavePrompt("Kakitangan password"))
+                    .leaveInputField()
+                    .accessibilityLabel("Kakitangan password")
+                    .onSubmit(submit)
+            }
+
+            if let errorMessage {
+                Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack(spacing: 10) {
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .buttonStyle(.liquidGlass)
+                .keyboardShortcut(.cancelAction)
+                .disabled(isSigningIn)
+
+                Button(action: submit) {
+                    if isSigningIn {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(isAdding ? "Sign in & add" : "Sign in & update")
+                    }
+                }
+                .buttonStyle(.liquidGlassProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSubmit)
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .background(LeaveBackdrop())
+        .interactiveDismissDisabled(isSigningIn)
+    }
+
+    @ViewBuilder
+    private var header: some View {
+        switch mode {
+        case .add:
+            Label("Add Kakitangan account", systemImage: "person.crop.circle.badge.plus")
+                .font(.headline)
+                .foregroundStyle(Color.leaveInk)
+        case let .changePassword(email):
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Change password", systemImage: "key")
+                    .font(.headline)
+                    .foregroundStyle(Color.leaveInk)
+                Text(email)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.leaveMuted)
+            }
+        }
+    }
+
+    private func submit() {
+        guard canSubmit else {
+            return
+        }
+        isSigningIn = true
+        errorMessage = nil
+        Task {
+            defer { isSigningIn = false }
+            do {
+                if isAdding {
+                    try await model.addAccount(email: email, password: password)
+                } else {
+                    try await model.changeSelectedAccountPassword(to: password)
+                }
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 }
 
@@ -1173,7 +1333,8 @@ private struct MonitoredEmailsCard: View {
                     .accessibilityLabel("Look-ahead window in days")
             }
         }
-        .task { await model.loadManagedEmployeesIfNeeded() }
+        // Keyed on the account so switching accounts loads that account's employees too.
+        .task(id: model.selectedAccountID) { await model.loadManagedEmployeesIfNeeded() }
     }
 
     private var header: some View {
@@ -1212,13 +1373,15 @@ private struct MonitoredEmailsCard: View {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .buttonStyle(.liquidGlass)
-            .disabled(model.isLoadingEmployees)
+            .disabled(model.isLoadingEmployees || !(model.selectedAccount?.canLoadEmployees ?? false))
         }
     }
 
     @ViewBuilder
     private var pickerContent: some View {
-        if model.isLoadingEmployees && (model.selectedAccount?.managedEmployees.isEmpty ?? true) {
+        if let prompt = model.managedEmployeesPrompt {
+            emptyState(prompt)
+        } else if model.isLoadingEmployees && (model.selectedAccount?.managedEmployees.isEmpty ?? true) {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text("Loading employees…").foregroundStyle(Color.leaveMuted)
